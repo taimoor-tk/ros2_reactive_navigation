@@ -1,80 +1,56 @@
 #!/usr/bin/env python3
 
 # obstacle_avoider_node.py
-# Author: [Your Name]
+# Author: Taimoor
 # Date: April 2026
 #
-# This is the main ROS 2 node for reactive obstacle avoidance.
-# The robot uses a simple sense-process-act loop:
-#   1. Read LiDAR data from /scan
-#   2. Check distances in front, left, and right sectors
-#   3. Publish velocity commands to /cmd_vel based on what is detected
+# Reactive obstacle avoidance for TurtleBot3 in Webots.
+# Uses TwistStamped for /cmd_vel as required by the Webots diffdrive controller.
 #
-# The logic is intentionally simple so it is easy to debug and extend.
-# No map or path planning is involved — the robot reacts purely to sensor input.
+# Corner escape strategy:
+#   1. CORNER_TURN  — rotate 90 degrees toward more open side
+#   2. CORNER_DRIVE — drive forward for 1 second to leave the corner
+#   3. Resume normal FORWARD / TURNING navigation
 
 import math
+import time
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import LaserScan
-from geometry_msgs.msg import Twist
+from geometry_msgs.msg import TwistStamped
 
-
-# Distance threshold in metres. If an obstacle is closer than this
-# in the forward direction, the robot will stop and turn.
-SAFE_DISTANCE = 0.35
-
-# How fast the robot moves forward when the path is clear (m/s).
-LINEAR_SPEED = 0.15
-
-# How fast the robot rotates when turning away from an obstacle (rad/s).
-# Positive = left turn, negative = right turn (ROS convention).
-ANGULAR_SPEED = 0.5
-
-# How often (in Hz) we recalculate and publish a new velocity command.
-# 10 Hz gives us a fresh decision every 100 ms which is fast enough
-# for a slow-moving robot in a static environment.
-TIMER_RATE = 10.0
+SAFE_DISTANCE      = 0.45
+LINEAR_SPEED       = 0.15
+ANGULAR_SPEED      = 0.5
+TIMER_RATE         = 10.0
+STUCK_TIMEOUT      = 2.0
+TURN_90_DURATION   = (math.pi / 2) / ANGULAR_SPEED  # ~3.14 seconds
+CORNER_DRIVE_TIME  = 2.0   # seconds to drive forward after corner turn
 
 
 class ObstacleAvoider(Node):
     """
-    A ROS 2 node that makes a differential drive robot navigate
-    around obstacles using only LiDAR range data.
-
-    The robot moves forward when the way is clear.
-    When something blocks the forward sector, it compares the left
-    and right readings and turns toward the more open side.
+    Four-state reactive navigation:
+      FORWARD      — drive ahead when path is clear
+      TURNING      — rotate away from obstacle
+      CORNER_TURN  — forced 90 degree turn when stuck
+      CORNER_DRIVE — drive forward briefly after corner turn to leave wall
     """
 
     def __init__(self):
         super().__init__('obstacle_avoider_node')
-
         self.get_logger().info('Obstacle avoider node starting up...')
 
-        # This will hold the most recent LaserScan message we received.
-        # We initialise it to None so we can check if data has arrived yet.
         self.latest_scan = None
+        self.state = 'FORWARD'
+        self.state_start_time = time.time()
+        self.turn_direction = 1.0  # +1 = left, -1 = right
 
-        # Subscribe to the LiDAR topic. The callback just stores the message
-        # so our timer-driven control loop can use it at a steady rate.
         self.scan_subscriber = self.create_subscription(
-            LaserScan,
-            '/scan',
-            self.scan_callback,
-            10  # QoS queue depth of 10 messages
+            LaserScan, '/scan', self.scan_callback, 10
         )
-
-        # Publisher for velocity commands. We send Twist messages to /cmd_vel.
-        self.cmd_publisher = self.create_publisher(Twist, '/cmd_vel', 10)
-
-        # Timer that fires at TIMER_RATE Hz and drives the control loop.
-        # Using a timer instead of acting directly inside scan_callback
-        # gives us a consistent output rate regardless of sensor publish rate.
-        self.control_timer = self.create_timer(
-            1.0 / TIMER_RATE,
-            self.control_loop
-        )
+        self.cmd_publisher = self.create_publisher(TwistStamped, '/cmd_vel', 10)
+        self.control_timer = self.create_timer(1.0 / TIMER_RATE, self.control_loop)
 
         self.get_logger().info(
             f'Ready. Safe distance: {SAFE_DISTANCE} m | '
@@ -82,190 +58,170 @@ class ObstacleAvoider(Node):
             f'Turn speed: {ANGULAR_SPEED} rad/s'
         )
 
-    # ------------------------------------------------------------------
-    # Sensor callback
-    # ------------------------------------------------------------------
-
     def scan_callback(self, msg: LaserScan):
-        """
-        Called every time a new LaserScan message arrives on /scan.
-        We just store the message here. The actual decision-making
-        happens in the control loop timer callback below.
-        """
+        """Store the latest scan for use in the control loop."""
         self.latest_scan = msg
 
-    # ------------------------------------------------------------------
-    # Helper: extract the minimum distance in an angle sector
-    # ------------------------------------------------------------------
-
-    def get_min_distance_in_sector(self, ranges, total_readings,
-                                   angle_min_deg, angle_max_deg):
+    def get_distance_at_angle(self, scan, target_angle_deg):
         """
-        Returns the minimum (closest obstacle) distance found within
-        a sector defined by angle_min_deg and angle_max_deg.
-
-        The LaserScan ranges array is indexed 0 to len-1, where index 0
-        corresponds to angle_min in the message and each index step is
-        angle_increment radians. We convert the desired sector angles
-        to index positions and slice the array.
-
-        If the sector spans the 0-degree boundary (e.g., 350 to 10 degrees)
-        we split it into two slices and combine them.
-
-        Any NaN or infinity values are ignored — they mean the sensor
-        returned no valid reading at that angle.
+        Returns the closest valid range reading near target_angle_deg.
+        Handles Webots negative scan increment correctly.
         """
-        # Work out how many index steps correspond to one degree
-        indices_per_degree = total_readings / 360.0
+        target_rad = math.radians(target_angle_deg)
+        angle_increment = scan.angle_increment
 
-        start_idx = int(angle_min_deg * indices_per_degree)
-        end_idx = int(angle_max_deg * indices_per_degree)
-
-        # Handle the wrap-around case (sector crosses the 0/360 boundary)
-        if start_idx > end_idx:
-            sector = list(ranges[start_idx:]) + list(ranges[:end_idx])
-        else:
-            sector = list(ranges[start_idx:end_idx])
-
-        # Filter out invalid readings before taking the minimum
-        valid_readings = [
-            r for r in sector
-            if not math.isnan(r) and not math.isinf(r) and r > 0.0
-        ]
-
-        if len(valid_readings) == 0:
-            # No valid data in this sector — treat it as very far away
-            # so we do not trigger an unnecessary stop
+        if angle_increment == 0:
             return float('inf')
 
-        return min(valid_readings)
+        index = int(round((target_rad - scan.angle_min) / angle_increment))
+        index = max(0, min(index, len(scan.ranges) - 1))
 
-    # ------------------------------------------------------------------
-    # Main control loop
-    # ------------------------------------------------------------------
+        best = float('inf')
+        for i in range(max(0, index - 5), min(len(scan.ranges), index + 5)):
+            r = scan.ranges[i]
+            if not math.isnan(r) and not math.isinf(r) and r > 0.0:
+                best = min(best, r)
+        return best
+
+    def get_sector_min(self, scan, start_deg, end_deg):
+        """
+        Returns the minimum distance across a sector.
+        Samples every 2 degrees for reliable detection.
+        """
+        min_dist = float('inf')
+        if start_deg <= end_deg:
+            angles = range(int(start_deg), int(end_deg), 2)
+        else:
+            angles = list(range(int(start_deg), 360, 2)) + \
+                     list(range(0, int(end_deg), 2))
+        for angle in angles:
+            d = self.get_distance_at_angle(scan, angle)
+            if d < min_dist:
+                min_dist = d
+        return min_dist
+
+    def set_state(self, new_state):
+        """Switch to a new state and reset the state timer."""
+        if new_state != self.state:
+            self.get_logger().info(f'State: {self.state} → {new_state}')
+            self.state = new_state
+            self.state_start_time = time.time()
+
+    def time_in_state(self):
+        """Returns seconds spent in the current state."""
+        return time.time() - self.state_start_time
 
     def control_loop(self):
         """
-        This function runs at TIMER_RATE Hz. It reads the latest scan,
-        decides what the robot should do, and publishes a Twist command.
-
-        Decision priority:
-          1. If no scan data yet — stop and wait
-          2. If forward sector is clear — drive forward
-          3. If forward is blocked and left has more space — turn left
-          4. If forward is blocked and right has more space — turn right
-          5. If both sides equally blocked — default to turning left
+        Main control loop running at TIMER_RATE Hz.
+        Reads sensor data, updates state, publishes velocity.
         """
-
-        # If we have not received any sensor data yet, just wait quietly
         if self.latest_scan is None:
             self.get_logger().warn(
-                'Waiting for LiDAR data on /scan...', throttle_duration_sec=2.0
+                'Waiting for LiDAR data on /scan...',
+                throttle_duration_sec=2.0
             )
             self.publish_velocity(0.0, 0.0)
             return
 
         scan = self.latest_scan
-        num_readings = len(scan.ranges)
+        forward_dist = self.get_sector_min(scan, 340, 20)
+        left_dist    = self.get_sector_min(scan, 10,  90)
+        right_dist   = self.get_sector_min(scan, 270, 350)
 
-        if num_readings == 0:
-            self.get_logger().warn('Received empty scan — skipping cycle.')
-            self.publish_velocity(0.0, 0.0)
+        self.get_logger().info(
+            f'[{self.state}] '
+            f'Front: {forward_dist:.2f} m | '
+            f'Left: {left_dist:.2f} m | '
+            f'Right: {right_dist:.2f} m'
+        )
+
+        # ---- CORNER_TURN state ----
+        # Rotate 90 degrees toward the more open side.
+        # Time-based — ignores sensors during the turn so it always completes.
+        if self.state == 'CORNER_TURN':
+            if self.time_in_state() < TURN_90_DURATION:
+                self.publish_velocity(0.0, ANGULAR_SPEED * self.turn_direction)
+            else:
+                # Turn complete — now drive forward to leave the corner
+                self.get_logger().info('90 degree turn done — driving away from corner.')
+                self.set_state('CORNER_DRIVE')
+                self.publish_velocity(LINEAR_SPEED, 0.0)
             return
 
-        # ---- Read the three directional sectors ----
-        #
-        # Forward: 355 to 5 degrees (the narrow cone directly ahead)
-        # Left:     45 to 90 degrees
-        # Right:   270 to 315 degrees
-        #
-        # These ranges were chosen to give a wide enough view to catch
-        # obstacles approaching from slightly off-centre, while keeping
-        # left and right clearly separated to avoid ambiguity.
-
-        forward_dist = self.get_min_distance_in_sector(
-            scan.ranges, num_readings, 355, 5
-        )
-        left_dist = self.get_min_distance_in_sector(
-            scan.ranges, num_readings, 45, 90
-        )
-        right_dist = self.get_min_distance_in_sector(
-            scan.ranges, num_readings, 270, 315
-        )
-
-        # Log the current readings at debug level (visible with --ros-args --log-level debug)
-        self.get_logger().debug(
-            f'Front: {forward_dist:.2f} m | Left: {left_dist:.2f} m | Right: {right_dist:.2f} m'
-        )
-
-        # ---- Apply decision rules ----
-
-        if forward_dist > SAFE_DISTANCE:
-            # Path ahead is clear — move forward
-            self.get_logger().debug('Path clear — moving forward.')
-            self.publish_velocity(LINEAR_SPEED, 0.0)
-
-        else:
-            # Something is blocking the forward path
-            self.get_logger().info(
-                f'Obstacle detected at {forward_dist:.2f} m — deciding turn direction.'
-            )
-
-            if left_dist >= right_dist:
-                # Left side has equal or more space — turn left
-                self.get_logger().info('Turning left (more space on the left).')
-                self.publish_velocity(0.0, ANGULAR_SPEED)
+        # ---- CORNER_DRIVE state ----
+        # Drive forward for CORNER_DRIVE_TIME seconds after the corner turn.
+        # This moves the robot away from the wall before resuming normal logic.
+        # If something blocks us during this drive, stop and go back to TURNING.
+        if self.state == 'CORNER_DRIVE':
+            if self.time_in_state() < CORNER_DRIVE_TIME:
+                if forward_dist > 0.20:
+                    # Still enough space — keep driving forward
+                    self.publish_velocity(LINEAR_SPEED, 0.0)
+                else:
+                    # Something appeared directly ahead — stop and turn
+                    self.get_logger().warn('Obstacle during corner drive — switching to TURNING.')
+                    self.set_state('TURNING')
+                    self.publish_velocity(0.0, ANGULAR_SPEED * self.turn_direction)
             else:
-                # Right side has more space — turn right
-                self.get_logger().info('Turning right (more space on the right).')
-                self.publish_velocity(0.0, -ANGULAR_SPEED)
+                # Finished corner drive — back to normal navigation
+                self.get_logger().info('Corner escape complete — resuming normal navigation.')
+                self.set_state('FORWARD')
+                self.publish_velocity(LINEAR_SPEED, 0.0)
+            return
 
-    # ------------------------------------------------------------------
-    # Helper: build and publish a Twist message
-    # ------------------------------------------------------------------
+        # ---- TURNING state ----
+        # Rotate toward open side. If stuck too long, trigger corner escape.
+        if self.state == 'TURNING':
+            if forward_dist > SAFE_DISTANCE:
+                self.set_state('FORWARD')
+                self.publish_velocity(LINEAR_SPEED, 0.0)
+            elif self.time_in_state() > STUCK_TIMEOUT:
+                self.turn_direction = 1.0 if left_dist >= right_dist else -1.0
+                self.get_logger().warn(
+                    f'Stuck! Forcing 90 degree turn '
+                    f'{"left" if self.turn_direction > 0 else "right"}.'
+                )
+                self.set_state('CORNER_TURN')
+                self.publish_velocity(0.0, ANGULAR_SPEED * self.turn_direction)
+            else:
+                self.turn_direction = 1.0 if left_dist >= right_dist else -1.0
+                self.publish_velocity(0.0, ANGULAR_SPEED * self.turn_direction)
+            return
+
+        # ---- FORWARD state ----
+        # Drive ahead. Switch to TURNING if obstacle detected.
+        if forward_dist > SAFE_DISTANCE:
+            self.set_state('FORWARD')
+            self.publish_velocity(LINEAR_SPEED, 0.0)
+        else:
+            self.turn_direction = 1.0 if left_dist >= right_dist else -1.0
+            self.set_state('TURNING')
+            self.publish_velocity(0.0, ANGULAR_SPEED * self.turn_direction)
 
     def publish_velocity(self, linear_x: float, angular_z: float):
-        """
-        Creates a Twist message and publishes it to /cmd_vel.
-
-        linear_x  — forward speed in m/s (negative = backwards)
-        angular_z — rotation speed in rad/s (positive = left, negative = right)
-        """
-        msg = Twist()
-        msg.linear.x = linear_x
-        msg.angular.z = angular_z
+        """Build and publish a TwistStamped message to /cmd_vel."""
+        msg = TwistStamped()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = 'base_link'
+        msg.twist.linear.x = linear_x
+        msg.twist.angular.z = angular_z
         self.cmd_publisher.publish(msg)
 
-    # ------------------------------------------------------------------
-    # Clean shutdown
-    # ------------------------------------------------------------------
-
     def stop_robot(self):
-        """
-        Publishes a zero-velocity command to bring the robot to a full stop.
-        Called automatically when the node is shutting down.
-        """
+        """Send zero velocity to stop the robot cleanly on shutdown."""
         self.get_logger().info('Shutting down — stopping robot.')
         self.publish_velocity(0.0, 0.0)
 
 
-# ------------------------------------------------------------------
-# Entry point
-# ------------------------------------------------------------------
-
 def main(args=None):
     rclpy.init(args=args)
-
     node = ObstacleAvoider()
-
     try:
-        # Keep the node alive and processing callbacks until Ctrl+C
         rclpy.spin(node)
     except KeyboardInterrupt:
-        # This is the normal way to stop the node during development
         pass
     finally:
-        # Make sure the robot stops moving before we exit
         node.stop_robot()
         node.destroy_node()
         rclpy.shutdown()
